@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 
 const root = process.cwd();
 const findings = [];
-const git = (...args) => execFileSync('git', args, { cwd: root, maxBuffer: 64 * 1024 * 1024 });
+const git = (...args) => execFileSync('git', args, { cwd: root, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
 const report = (file, rule) => findings.push({ file, rule });
 const secrets = [
   ['github-token', /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b/],
@@ -47,19 +47,32 @@ if (process.argv.includes('--history')) {
   }
 } else {
   const staged = process.argv.includes('--staged');
+  const read = name => staged ? git('show', ':' + name) : readFileSync(resolve(root, name));
+  const readConfig = name => {
+    try {
+      const value = JSON.parse(read(name).toString('utf8'));
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Expected a configuration object');
+      return value;
+    } catch {
+      report(name, 'unreadable-or-invalid-json');
+      return null;
+    }
+  };
   const names = (staged ? git('diff', '--cached', '--name-only', '--diff-filter=ACMR', '-z') : git('ls-files', '-z')).toString().split('\0').filter(Boolean);
   for (const name of names) {
-    try { inspect(name, staged ? git('show', ':' + name) : readFileSync(resolve(root, name))); }
+    try { inspect(name, read(name)); }
     catch { report(name, 'unreadable-tracked-file'); }
   }
-  const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
-  if (pkg.packageManager !== 'pnpm@11.19.0' || pkg.engines?.node !== '24.x') report('package.json', 'runtime-standard');
-  for (const group of ['dependencies', 'devDependencies']) for (const [name, version] of Object.entries(pkg[group] || {})) {
-    if (!/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version)) report('package.json', 'unpinned-dependency:' + name);
+  const pkg = readConfig('package.json');
+  if (pkg) {
+    if (pkg.packageManager !== 'pnpm@11.19.0' || pkg.engines?.node !== '24.x') report('package.json', 'runtime-standard');
+    for (const group of ['dependencies', 'devDependencies']) for (const [name, version] of Object.entries(pkg[group] || {})) {
+      if (!/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version)) report('package.json', 'unpinned-dependency:' + name);
+    }
+    for (const name of ['lint', 'typecheck', 'test', 'build', 'security:check', 'security:history', 'verify']) if (!pkg.scripts?.[name]) report('package.json', 'missing-script:' + name);
   }
-  for (const name of ['lint', 'typecheck', 'test', 'build', 'security:check', 'security:history', 'verify']) if (!pkg.scripts?.[name]) report('package.json', 'missing-script:' + name);
-  const config = JSON.parse(readFileSync('vercel.json', 'utf8'));
-  if (config.git?.deploymentEnabled !== false) report('vercel.json', 'automatic-deployment-enabled');
+  const config = readConfig('vercel.json');
+  if (config && config.git?.deploymentEnabled !== false) report('vercel.json', 'automatic-deployment-enabled');
 }
 
 const unique = [...new Map(findings.map(x => [x.file + ':' + x.rule, x])).values()];
